@@ -1,0 +1,204 @@
+python-telegram-bot==21.9
+import sqlite3
+from contextlib import contextmanager
+
+DB_NAME = "bookings.db"
+
+
+def init_db():
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                service TEXT,
+                booking_date TEXT,
+                booking_time TEXT,
+                client_name TEXT,
+                phone TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS unique_slot
+            ON bookings (booking_date, booking_time)
+        """)
+
+
+@contextmanager
+def get_db():
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def is_slot_taken(date, time):
+    with get_db() as conn:
+        cur = conn.execute(
+            "SELECT 1 FROM bookings WHERE booking_date=? AND booking_time=?",
+            (date, time)
+        )
+        return cur.fetchone() is not None
+
+
+def save_booking(user_id, username, service, date, time, name, phone):
+    try:
+        with get_db() as conn:
+            conn.execute("""
+                INSERT INTO bookings (
+                    user_id, username, service,
+                    booking_date, booking_time,
+                    client_name, phone
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (user_id, username, service, date, time, name, phone))
+            conn.commit()
+        return True
+    except:
+        return False
+import os
+from datetime import datetime, timedelta
+from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+    ContextTypes,
+)
+
+from database import init_db, is_slot_taken, save_booking
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
+
+SERVICE, DATE, TIME, NAME, PHONE = range(5)
+
+SERVICES = [
+    "Мужская стрижка",
+    "Стрижка + борода",
+    "Борода"
+]
+
+TIME_SLOTS = [
+    "10:00", "11:00", "12:00",
+    "13:00", "15:00", "16:00", "17:00"
+]
+
+
+def get_dates():
+    today = datetime.now().date()
+    return [(today + timedelta(days=i)).strftime("%d.%m") for i in range(7)]
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [[s] for s in SERVICES]
+    await update.message.reply_text(
+        "Выбери услугу:",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    )
+    return SERVICE
+
+
+async def service(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["service"] = update.message.text
+
+    keyboard = [[d] for d in get_dates()]
+    await update.message.reply_text(
+        "Выбери дату:",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+    )
+    return DATE
+
+
+async def date(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["date"] = update.message.text
+
+    free = []
+    for t in TIME_SLOTS:
+        if not is_slot_taken(context.user_data["date"], t):
+            free.append([t])
+
+    await update.message.reply_text(
+        "Выбери время:",
+        reply_markup=ReplyKeyboardMarkup(free, resize_keyboard=True)
+    )
+    return TIME
+
+
+async def time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["time"] = update.message.text
+
+    await update.message.reply_text(
+        "Введите имя:",
+        reply_markup=ReplyKeyboardRemove()
+    )
+    return NAME
+
+
+async def name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["name"] = update.message.text
+    await update.message.reply_text("Введите телефон:")
+    return PHONE
+
+
+async def phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    data = context.user_data
+    user = update.effective_user
+
+    ok = save_booking(
+        user.id,
+        user.username,
+        data["service"],
+        data["date"],
+        data["time"],
+        data["name"],
+        update.message.text
+    )
+
+    if not ok:
+        await update.message.reply_text("Это время занято. Нажми /start")
+        return ConversationHandler.END
+
+    text = f"""
+✅ Запись:
+
+{data["service"]}
+{data["date"]} {data["time"]}
+{data["name"]}
+{update.message.text}
+"""
+
+    await update.message.reply_text(text)
+
+    if ADMIN_CHAT_ID:
+        await context.bot.send_message(ADMIN_CHAT_ID, text)
+
+    return ConversationHandler.END
+
+
+def main():
+    init_db()
+
+    app = Application.builder().token(TOKEN).build()
+
+    conv = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={
+            SERVICE: [MessageHandler(filters.TEXT, service)],
+            DATE: [MessageHandler(filters.TEXT, date)],
+            TIME: [MessageHandler(filters.TEXT, time)],
+            NAME: [MessageHandler(filters.TEXT, name)],
+            PHONE: [MessageHandler(filters.TEXT, phone)],
+        },
+        fallbacks=[]
+    )
+
+    app.add_handler(conv)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
